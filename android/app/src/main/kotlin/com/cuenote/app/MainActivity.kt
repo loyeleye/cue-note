@@ -314,6 +314,7 @@ private fun AppNav(app: CueNoteApp) {
                     onSendToTeacher = { nav.navigate("next") },
                     voiceNote = if (email != null) { path -> app.practice.voiceNote(path) } else null,
                     onAsk = { card -> app.practice.ask(card, null, "Can we go over this one? “${card.cue.ifBlank { card.herWords.take(80) }}”") },
+                    onAskText = { text -> app.practice.ask(null, null, "Lesson of ${java.text.SimpleDateFormat("MMM d", java.util.Locale.getDefault()).format(java.util.Date(lesson.recordedAt))}: $text") },
                     localOnly = teacherVersion.let { app.lessonTeachers.isLocalOnly(id) },
                     deletingOnline = teacherVersion.let { app.lessonTeachers.isLocalOnly(id) && id in app.lessonTeachers.pendingSync() },
                 )
