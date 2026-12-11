@@ -117,15 +117,21 @@ class LessonStream(private val dir: File) {
         val out = FloatArray(buckets)
         val from = LessonAudio.msToFrames(startMs.coerceAtLeast(0)).coerceAtMost(totalFrames)
         val to = LessonAudio.msToFrames(endMs).coerceIn(from, totalFrames)
-        val n = (to - from).toInt()
+        val n = to - from
         if (n <= 0 || buckets <= 0) return out
-        val pcm = mono(from, n)
+        // Bucket by bucket, a second at a time at most, so a long loop never sits in memory whole.
         for (b in 0 until buckets) {
-            val s = (b.toLong() * pcm.size / buckets).toInt()
-            val e = ((b + 1).toLong() * pcm.size / buckets).toInt().coerceAtLeast(s + 1).coerceAtMost(pcm.size)
+            val s = from + b * n / buckets
+            val e = (from + (b + 1) * n / buckets).coerceAtLeast(s + 1).coerceAtMost(to)
             var peak = 0
-            var i = s
-            while (i < e) { val a = kotlin.math.abs(pcm[i].toInt()); if (a > peak) peak = a; i += 4 }
+            var at = s
+            while (at < e) {
+                val piece = mono(at, minOf(e - at, 48_000L).toInt())
+                if (piece.isEmpty()) break
+                var i = 0
+                while (i < piece.size) { val a = kotlin.math.abs(piece[i].toInt()); if (a > peak) peak = a; i += 4 }
+                at += piece.size
+            }
             out[b] = peak / 32768f
         }
         return out

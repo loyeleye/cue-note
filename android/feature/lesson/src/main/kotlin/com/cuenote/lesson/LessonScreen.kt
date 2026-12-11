@@ -107,6 +107,16 @@ import com.cuenote.data.pipeline.LessonPipelineWorker
 import com.cuenote.data.sync.LessonUploadWorker
 import com.cuenote.pipeline.cards.CloudIds
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.Dispatchers
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Repeat
+import com.cuenote.pipeline.Bookmark
+import com.cuenote.pipeline.BookmarkStore
+import com.cuenote.pipeline.LessonMarks
+import com.cuenote.pipeline.audio.LoopRange
 import java.io.File
 
 /**
@@ -141,6 +151,8 @@ fun LessonScreen(
     onSendToTeacher: (() -> Unit)? = null,
     /** Adds a point to the questions for the next lesson; null hides "Add to my questions". */
     onAsk: (suspend (CardEntity) -> Unit)? = null,
+    /** Adds a question in the student's words (a bookmark's), for the next lesson; null hides "Ask next lesson". */
+    onAskText: (suspend (String) -> Unit)? = null,
     /** Fetches a teacher's voice note to the phone; null when signed out. */
     voiceNote: (suspend (String) -> File?)? = null,
     /**
@@ -222,6 +234,30 @@ fun LessonScreen(
     }
     // Checked once per change, not on every frame: only clips that are on the phone.
     val clipFile: Map<String, String> = remember(clips) { clips.filter { File(it.file).isFile }.associate { it.id to it.file } }
+
+    // The whole recording, to listen through, jump around, loop and bookmark. Null when the audio isn't on the phone.
+    val whole = rememberLessonPlayer(lessonDir)
+    LaunchedEffect(whole) { whole?.onStart = { player.stop() } }
+    LaunchedEffect(player.playing) { if (player.playing != null) whole?.pause() }
+    val marksStore = remember(lessonDir) { BookmarkStore(lessonDir) }
+    var lessonMarks by remember { mutableStateOf(LessonMarks()) }
+    LaunchedEffect(marksStore) { lessonMarks = withContext(Dispatchers.IO) { marksStore.read() } }
+    fun changeMarks(f: BookmarkStore.() -> Unit) = scope.launch {
+        lessonMarks = withContext(Dispatchers.IO) { marksStore.f(); marksStore.read() }
+    }
+    var justMarked by remember { mutableStateOf<Bookmark?>(null) }
+    var editingMark by remember { mutableStateOf<Bookmark?>(null) }
+    LaunchedEffect(justMarked) { if (justMarked != null) { kotlinx.coroutines.delay(6_000); justMarked = null } }
+    fun bookmarkNow() {
+        val p = whole ?: return
+        val at = p.positionMs
+        scope.launch {
+            val b = withContext(Dispatchers.IO) { marksStore.add(at) }
+            lessonMarks = withContext(Dispatchers.IO) { marksStore.read() }
+            justMarked = b
+        }
+    }
+    val listState = rememberLazyListState()
     val clipMs: Map<String, Long> = remember(clips) { clips.associate { it.file to (it.endMs - it.startMs) } }
     val outline = remember(exercises, takes, feedback, cards) { LessonOutline.build(exercises, takes, feedback, cards) }
     val takeByCloud = remember(takes) { takes.associateBy { CloudIds.take(it.id) } }
@@ -235,6 +271,28 @@ fun LessonScreen(
     // The points from this lesson on her setlist, in lesson order: what "Start practicing" opens.
     val onList = remember(groups, overrides) { groups.map { it.card }.filter { SetlistStore.isOn(it, overrides) } }
 
+    // The bar's sections and marks: each exercise or song, the teacher's notes, the student's bookmarks.
+    val spans = remember(outline) {
+        outline.mapIndexed { i, sec ->
+            val next = outline.getOrNull(i + 1)?.startMs ?: Long.MAX_VALUE
+            LessonSpan(sec.name, sec.startMs, minOf(sec.exercise?.endMs?.takeIf { it > sec.startMs } ?: next, next))
+        }
+    }
+    val barMarks = remember(groups, lessonMarks) {
+        (groups.map { LessonMark(it.card.spanStartMs, mine = false, label = it.card.cue) } +
+            lessonMarks.bookmarks.map { LessonMark(it.atMs, mine = true, label = it.name) }).sortedBy { it.atMs }
+    }
+    // Each bookmark goes in the section it falls in (the first, if before them all).
+    val marksIn: Map<Int, List<Bookmark>> = remember(outline, lessonMarks) {
+        lessonMarks.bookmarks.groupBy { b -> outline.indexOfLast { it.startMs <= b.atMs }.coerceAtLeast(0) }
+    }
+    val takeSpans = remember(takes) { takes.map { it.startMs to it.endMs } }
+    fun loopNote(c: CardEntity) {
+        val p = whole ?: return
+        p.startLoop(LoopRange.aroundNote(c.spanStartMs, c.spanEndMs, takeSpans, p.durationMs), c.cue.ifBlank { null })
+        scope.launch { listState.animateScrollToItem(0) }
+    }
+
     Scaffold(topBar = {
         TopAppBar(
             title = { Text("Lesson", style = MaterialTheme.typography.titleMedium) },
@@ -245,14 +303,39 @@ fun LessonScreen(
     }, snackbarHost = { SnackbarHost(snackbar) }, bottomBar = {
         // Kept on the phone: practice from the phone's notes, but nothing goes to a teacher from here.
         val send = if (localOnly) null else onSendToTeacher
-        if ((onPractice != null || send != null) && (cards.isNotEmpty() || takes.isNotEmpty())) {
-            NextStepBar(onList.size, onList.firstOrNull()?.id?.let { id -> onPractice?.let { { it(id) } } }, send)
+        Column {
+            justMarked?.let { b -> BookmarkedBar(b, onName = { editingMark = b; justMarked = null }, onUndo = { justMarked = null; changeMarks { remove(b.id) } }) }
+            val scrolledAway by remember { derivedStateOf { listState.firstVisibleItemIndex > 0 } }
+            if (whole != null && scrolledAway) MiniLessonPlayer(whole, spans, onBookmark = ::bookmarkNow) {
+                scope.launch { listState.animateScrollToItem(0) }
+            }
+            if ((onPractice != null || send != null) && (cards.isNotEmpty() || takes.isNotEmpty())) {
+                NextStepBar(onList.size, onList.firstOrNull()?.id?.let { id -> onPractice?.let { { it(id) } } }, send)
+            }
         }
     }) { padding ->
         LazyColumn(
             Modifier.padding(padding).padding(horizontal = 16.dp).fillMaxSize(),
+            state = listState,
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
+            item(key = "whole") {
+                if (whole != null) WholeLessonCard(
+                    whole, spans, barMarks, lessonMarks.loops,
+                    onBookmark = ::bookmarkNow,
+                    onSaveLoop = {
+                        val l = whole.loop
+                        if (l != null) changeMarks { saveLoop(l.startMs, l.endMs, whole.loopTitle.orEmpty(), whole.gap.name, whole.speed) }
+                    },
+                    onRemoveLoop = { l -> changeMarks { removeLoop(l.id) } },
+                ) else Spacer(Modifier.height(0.dp))
+            }
+            if (whole != null && outline.isEmpty() && lessonMarks.bookmarks.isNotEmpty()) {
+                item(key = "marks-title") { SectionTitle("Your bookmarks") }
+                items(lessonMarks.bookmarks, key = { "bm-" + it.id }) { b ->
+                    BookmarkRow(b, now = false, onPlay = { whole.seekTo(b.atMs) }, onEdit = { editingMark = b }, modifier = Modifier.animateItem())
+                }
+            }
             item {
                 Status(
                     lesson, takes, feedback, cards, outline.size, progress, cardProgress,
@@ -360,6 +443,8 @@ fun LessonScreen(
                             SetlistStore.isOn(c, overrides),
                             voiceNote = voiceNote,
                             ownWords = if (c.onPhone) { text -> scope.launch { repo.setOwnWords(c.id, text) } } else null,
+                            fromHere = whole?.let { p -> { p.seekTo((c.spanStartMs - LoopRange.LEAD_IN_MS).coerceAtLeast(0)) } },
+                            loopIt = whole?.let { { loopNote(c) } },
                             nudge = Nudge(
                                 open = c.id !in nudged, asked = c.id in asked,
                                 ask = onAsk?.let { ask -> { scope.launch { runCatching { ask(c) }.onSuccess { doneNudge(c.id, true) } } } },
@@ -367,7 +452,24 @@ fun LessonScreen(
                             ),
                         ) { on -> repo.setlistStore.set(c.id, on) }
                     }
-                    items(sec.cues, key = { it.card.id }) { card(it, Modifier.animateItem()) }
+                    val secMarks = if (whole != null) marksIn[outline.indexOf(sec)].orEmpty() else emptyList()
+                    if (secMarks.isEmpty()) items(sec.cues, key = { it.card.id }) { card(it, Modifier.animateItem()) }
+                    else {
+                        // In lesson order: each bookmark before the first note that comes after it.
+                        val rows = mutableListOf<Any>()
+                        val pending = secMarks.sortedBy { it.atMs }.toMutableList()
+                        for (g in sec.cues) {
+                            while (pending.isNotEmpty() && pending.first().atMs < g.card.spanStartMs) rows.add(pending.removeAt(0))
+                            rows.add(g)
+                        }
+                        rows.addAll(pending)
+                        items(rows, key = { r -> if (r is Bookmark) "bm-" + r.id else (r as LessonOutline.CueGroup).card.id }) { r ->
+                            if (r is Bookmark) {
+                                val now = whole != null && whole.playing && whole.positionMs in r.atMs..(r.atMs + 15_000)
+                                BookmarkRow(r, now, onPlay = { whole?.seekTo(r.atMs) }, onEdit = { editingMark = r }, modifier = Modifier.animateItem())
+                            } else card(r as LessonOutline.CueGroup, Modifier.animateItem())
+                        }
+                    }
                     items(sec.guesses, key = { "guess-" + it.feedback.id }) { g ->
                         val take = g.feedback.takeId
                         val her = clipFile[CloudIds.feedback(g.feedback.id)]
@@ -424,6 +526,24 @@ fun LessonScreen(
                 }
             }
         }
+    }
+
+    editingMark?.let { b ->
+        BookmarkSheet(
+            b, taughtBy, whole?.durationMs ?: b.atMs,
+            canAsk = onAskText != null && !localOnly,
+            onHear = { at -> whole?.seekTo(at) },
+            onSave = { nb ->
+                editingMark = null
+                changeMarks { update(nb) }
+                if (nb.asked && !b.asked) onAskText?.let { ask ->
+                    val what = nb.name.ifBlank { null }?.let { " “$it”" }.orEmpty()
+                    scope.launch { runCatching { ask("Can we go over this bit of the lesson, at ${lessonClock(nb.atMs)}?$what") } }
+                }
+            },
+            onDelete = { editingMark = null; changeMarks { remove(b.id) } },
+            onDismiss = { editingMark = null },
+        )
     }
 
     // Anything of it online goes too; the dialogs say so only when something went up.
@@ -636,6 +756,10 @@ private fun CueCard(
     nudge: Nudge,
     /** For one of the phone's own notes: saves the student's own words for it. Null for cards from the cloud. */
     ownWords: ((String) -> Unit)? = null,
+    /** Plays the whole lesson from just before this note; null when the recording isn't on the phone. */
+    fromHere: (() -> Unit)? = null,
+    /** Loops this note in the whole lesson: the teacher's words, the demo, the next try. */
+    loopIt: (() -> Unit)? = null,
     onSetlistChange: (Boolean) -> Unit,
 ) {
     val card = group.card
@@ -774,6 +898,10 @@ private fun CueCard(
                 bars(card.barStart, card.barEnd)?.let { Tag(it) }
                 if (group.repeats.isNotEmpty()) Tag("Your teacher said this ${group.all.size} times")
                 if (group.all.any { it.editedByTeacher }) Tag("✓ Checked by your teacher")
+            }
+            if (fromHere != null || loopIt != null) Row(Modifier.offset(x = (-12).dp)) {
+                fromHere?.let { TextButton(onClick = it) { Icon(Icons.Filled.PlayArrow, null, Modifier.size(18.dp)); Spacer(Modifier.width(4.dp)); Text("Play from here") } }
+                loopIt?.let { TextButton(onClick = it) { Icon(Icons.Filled.Repeat, null, Modifier.size(18.dp)); Spacer(Modifier.width(4.dp)); Text("Loop") } }
             }
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 PlayButton(her, player)
