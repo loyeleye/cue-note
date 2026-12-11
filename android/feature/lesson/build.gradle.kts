@@ -34,3 +34,5 @@ dependencies {
     implementation(libs.media3.session)
     debugImplementation(libs.compose.ui.tooling)
 }
+android { testOptions { unitTests { isReturnDefaultValues = true } } }
+dependencies { testImplementation(libs.junit) }

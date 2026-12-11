@@ -78,15 +78,27 @@ class LessonPlayer(
     var onStart: (() -> Unit)? = null
 
     private var controller: MediaController? = null
+    /** What the student tapped before the service answered: done once it does. */
+    private var waiting: ((MediaController) -> Unit)? = null
+    private var released = false
     private val future: ListenableFuture<MediaController> = MediaController.Builder(context, SessionToken(context, service))
         .setListener(object : MediaController.Listener {
             override fun onExtrasChanged(controller: MediaController, extras: Bundle) = mirror(extras)
+            override fun onDisconnected(controller: MediaController) {
+                this@LessonPlayer.controller = null
+                playing = false
+                if (!released) error = "Lost the player. Leave the lesson and open it again."
+            }
         })
         .buildAsync()
 
     init {
         future.addListener({
-            val c = runCatching { future.get() }.getOrNull() ?: run { error = "Couldn't reach the player."; return@addListener }
+            val c = runCatching { future.get() }.getOrNull() ?: run {
+                if (!released) error = "Couldn't reach the player."
+                waiting = null
+                return@addListener
+            }
             controller = c
             c.addListener(object : Player.Listener {
                 override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -99,15 +111,28 @@ class LessonPlayer(
             })
             mirror(c.sessionExtras)
             tick()
+            waiting?.let { w -> waiting = null; w(c) }
         }, MoreExecutors.directExecutor())
     }
 
     /** Is the service playing this lesson right now (rather than practice, or another lesson)? */
     private fun ours(): Boolean = WholeLesson.lessonOf(controller?.currentMediaItem?.mediaId) == lessonId
 
+    /**
+     * Runs [action] on the service now, or as soon as it answers if the
+     * student tapped before it did (the last tap wins).
+     */
+    private fun withService(action: (MediaController) -> Unit) {
+        val c = controller
+        when {
+            c != null && c.isConnected -> action(c)
+            released -> error = "Couldn't reach the player."
+            else -> waiting = action
+        }
+    }
+
     /** Queues this lesson at [atMs] if something else is queued. */
-    private fun claim(atMs: Long): MediaController? {
-        val c = controller ?: return null
+    private fun claim(c: MediaController, atMs: Long): MediaController {
         if (!ours()) {
             c.setMediaItem(WholeLesson.item(lessonId, title), atMs)
             c.prepare()
@@ -122,12 +147,16 @@ class LessonPlayer(
 
     fun play() {
         error = null
-        val c = claim(positionMs) ?: return
-        if (c.playbackState == Player.STATE_ENDED) c.seekTo(loop?.startMs ?: 0)
-        c.play()
+        playing = true
+        withService { s ->
+            val c = claim(s, positionMs)
+            if (c.playbackState == Player.STATE_ENDED) c.seekTo(loop?.startMs ?: 0)
+            c.play()
+        }
     }
 
     fun pause() {
+        waiting = null
         if (gapLeft > 0) command(WholeLesson.STOP_GAP)
         if (ours()) controller?.pause()
         playing = false
@@ -138,9 +167,12 @@ class LessonPlayer(
         val t = ms.coerceIn(0, durationMs)
         loop?.let { if (t < it.startMs || t > it.endMs) clearLoop() }
         positionMs = t
-        val c = claim(t) ?: return
-        c.seekTo(t)
-        if (play) { error = null; c.play() }
+        if (play) error = null
+        withService { s ->
+            val c = claim(s, t)
+            c.seekTo(t)
+            if (play) c.play()
+        }
     }
 
     fun back10() = seekTo(positionMs - 10_000, play = playing)
@@ -161,8 +193,10 @@ class LessonPlayer(
     fun startLoop(range: LoopRange.Range, title: String? = null) {
         loop = range; loopTitle = title; round = 1
         positionMs = range.startMs
-        claim(range.startMs) ?: return
-        command(WholeLesson.SET_LOOP, loopArgs(range, title, keep = false))
+        withService { s ->
+            claim(s, range.startMs)
+            command(WholeLesson.SET_LOOP, loopArgs(range, title, keep = false))
+        }
     }
 
     /** Moves A or B of the loop playing now, without starting it over. */
@@ -192,7 +226,11 @@ class LessonPlayer(
     }
 
     /** Lets go of the service; the lesson plays on if it's playing. */
-    fun release() = MediaController.releaseFuture(future)
+    fun release() {
+        released = true
+        waiting = null
+        MediaController.releaseFuture(future)
+    }
 
     private fun mirror(extras: Bundle) {
         marksVersion = extras.getInt(WholeLesson.MARKS, marksVersion)
@@ -232,7 +270,12 @@ fun rememberLessonPlayer(lessonDir: File, title: String, service: ComponentName?
         val stream = withContext(Dispatchers.IO) { runCatching { LessonStream(lessonDir) }.getOrNull() }
         if (stream != null && stream.durationMs > 0) player = LessonPlayer(context, stream, lessonDir.name, title, service)
     }
-    DisposableEffect(player) { onDispose { player?.release() } }
+    // Let go of the player this effect was made for. Reading `player` inside onDispose would
+    // see the new one, so the first handle made would cut itself off as soon as it appeared.
+    DisposableEffect(player) {
+        val made = player
+        onDispose { made?.release() }
+    }
     LaunchedEffect(player) {
         val p = player ?: return@LaunchedEffect
         while (true) { p.tick(); delay(if (p.playing) 50 else 300) }
