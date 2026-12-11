@@ -119,11 +119,9 @@ class CarLibrary(private val app: CueNoteApp, private val sounds: CarSounds) {
         }
         mediaId.startsWith(LESSON) -> {
             val l = app.lessons.lessons.first().firstOrNull { it.id == mediaId.removePrefix(LESSON) }
-            l?.let { lesson ->
-                val chunks = LessonFolder(File(lesson.dirPath)).chunks
-                Queue(chunks.mapIndexed { i, f ->
-                    item("lesson-${lesson.id}-$i", f, "Lesson, ${date(lesson.recordedAt)}", "Part ${i + 1} of ${chunks.size}", "Lessons")
-                })
+            // One seamless stream of the whole recording, not a playlist of its 30 s chunks.
+            l?.takeIf { LessonFolder(File(it.dirPath)).chunks.isNotEmpty() }?.let { lesson ->
+                Queue(listOf(com.cuenote.lesson.WholeLesson.item(lesson.id, "Lesson, ${date(lesson.recordedAt)}", teacher(lesson.id))))
             }
         }
         mediaId.startsWith(TRACK) -> track(mediaId.removePrefix(TRACK))?.let { Queue(listOf(it)) }

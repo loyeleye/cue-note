@@ -31,5 +31,6 @@ dependencies {
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.androidx.work.runtime)
     implementation(libs.media3.exoplayer)
+    implementation(libs.media3.session)
     debugImplementation(libs.compose.ui.tooling)
 }

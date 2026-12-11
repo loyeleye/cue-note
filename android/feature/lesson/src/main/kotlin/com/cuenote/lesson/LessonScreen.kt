@@ -153,6 +153,8 @@ fun LessonScreen(
     onAsk: (suspend (CardEntity) -> Unit)? = null,
     /** Adds a question in the student's words (a bookmark's), for the next lesson; null hides "Ask next lesson". */
     onAskText: (suspend (String) -> Unit)? = null,
+    /** The app's media service, which plays the whole lesson (on with the screen off); null hides the player. */
+    playbackService: android.content.ComponentName? = null,
     /** Fetches a teacher's voice note to the phone; null when signed out. */
     voiceNote: (suspend (String) -> File?)? = null,
     /**
@@ -236,12 +238,17 @@ fun LessonScreen(
     val clipFile: Map<String, String> = remember(clips) { clips.filter { File(it.file).isFile }.associate { it.id to it.file } }
 
     // The whole recording, to listen through, jump around, loop and bookmark. Null when the audio isn't on the phone.
-    val whole = rememberLessonPlayer(lessonDir)
+    val whole = rememberLessonPlayer(
+        lessonDir,
+        "Lesson, " + java.text.SimpleDateFormat("EEE d MMM", java.util.Locale.getDefault()).format(java.util.Date(lesson.recordedAt)),
+        playbackService,
+    )
     LaunchedEffect(whole) { whole?.onStart = { player.stop() } }
     LaunchedEffect(player.playing) { if (player.playing != null) whole?.pause() }
     val marksStore = remember(lessonDir) { BookmarkStore(lessonDir) }
     var lessonMarks by remember { mutableStateOf(LessonMarks()) }
-    LaunchedEffect(marksStore) { lessonMarks = withContext(Dispatchers.IO) { marksStore.read() } }
+    // Read again when a bookmark is made from the lock screen.
+    LaunchedEffect(marksStore, whole?.marksVersion) { lessonMarks = withContext(Dispatchers.IO) { marksStore.read() } }
     fun changeMarks(f: BookmarkStore.() -> Unit) = scope.launch {
         lessonMarks = withContext(Dispatchers.IO) { marksStore.f(); marksStore.read() }
     }
