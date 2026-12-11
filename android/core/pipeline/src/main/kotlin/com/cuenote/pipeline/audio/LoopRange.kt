@@ -35,6 +35,16 @@ object LoopRange {
     /** At the playhead, with nothing to go on. */
     fun aroundPlayhead(positionMs: Long, durationMs: Long): Range = fit(positionMs - BACK_MS, positionMs + AHEAD_MS, durationMs)
 
+    /**
+     * The pause between rounds: none, a breath, or time to sing the passage
+     * back (as long as the loop, within reason). [kind] is NONE, BREATHE or SING_BACK.
+     */
+    fun gapMs(kind: String, loopMs: Long): Long = when (kind) {
+        "BREATHE" -> 3_000L
+        "SING_BACK" -> loopMs.coerceIn(3_000, 45_000)
+        else -> 0L
+    }
+
     /** Moves one end by [deltaMs], keeping A before B by at least a second and inside the lesson. */
     fun nudge(r: Range, startEnd: Boolean, deltaMs: Long, durationMs: Long): Range =
         if (startEnd) r.copy(startMs = (r.startMs + deltaMs).coerceIn(0, r.endMs - 1_000))

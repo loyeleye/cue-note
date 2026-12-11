@@ -15,6 +15,15 @@ import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionResult
 import com.cuenote.app.CueNoteApp
 import com.cuenote.app.R
+import android.widget.Toast
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import com.cuenote.lesson.LessonPlayer
+import com.cuenote.lesson.LoopRunner
+import com.cuenote.lesson.WholeLesson
+import com.cuenote.lesson.WholeLessonSourceFactory
+import com.cuenote.pipeline.BookmarkStore
+import com.cuenote.pipeline.audio.LessonStream
+import com.cuenote.pipeline.audio.LoopRange
 import com.google.common.collect.ImmutableList
 import com.google.common.util.concurrent.ListenableFuture
 import kotlinx.coroutines.CoroutineScope
@@ -47,23 +56,48 @@ class CarPlaybackService : MediaLibraryService() {
     private var sitting: Sitting? = null
     private val saving = Mutex()
 
+    // The whole lesson, when the lesson screen (or the car's Lessons folder) plays one.
+    private lateinit var lessonSources: WholeLessonSourceFactory
+    private lateinit var loop: LoopRunner
+    private var marks = 0
+    /** The lesson the loop is on, and a loop asked for on a lesson that's still being queued. */
+    private var loopLesson: String? = null
+    private var pendingLoop: Bundle? = null
+
     override fun onCreate() {
         super.onCreate()
         val app = application as CueNoteApp
         sounds = CarSounds(this)
         library = CarLibrary(app, sounds)
+        lessonSources = WholeLessonSourceFactory(DefaultMediaSourceFactory(this)) { id ->
+            app.lessons.lessonDir(id).takeIf { it.isDirectory }
+        }
         player = ExoPlayer.Builder(this)
+            .setMediaSourceFactory(lessonSources)
             .setAudioAttributes(
                 AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(),
                 /* handleAudioFocus = */ true,
             )
             .setHandleAudioBecomingNoisy(true)
             .build()
+        loop = LoopRunner(player) { publish() }
         player.addListener(object : Player.Listener {
-            override fun onMediaItemTransition(item: MediaItem?, reason: Int) { item?.let(::reached) }
+            override fun onMediaItemTransition(item: MediaItem?, reason: Int) {
+                item?.let(::reached)
+                // A loop and a slower speed belong to the lesson they were set on.
+                if (lessonId() != loopLesson) { loop.clear(); loopLesson = null }
+                pendingLoop?.takeIf { it.getString(WholeLesson.LESSON) == lessonId() }?.let { pendingLoop = null; applyLoop(it) }
+                if (lessonId() == null && player.playbackParameters.speed != 1f) player.setPlaybackSpeed(1f)
+                session?.setCustomLayout(layout())
+                publish()
+            }
+            override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                // Play pressed during the gap between rounds: go straight on.
+                if (playWhenReady && loop.inGap) loop.cancelGap()
+            }
         })
         session = MediaLibrarySession.Builder(this, player, Callback())
-            .setCustomLayout(ImmutableList.of(coolDownButton))
+            .setCustomLayout(layout())
             .build()
     }
 
@@ -127,6 +161,61 @@ class CarPlaybackService : MediaLibraryService() {
         player.play()
     }
 
+    /** The lesson playing whole, if one is. */
+    private fun lessonId(): String? = WholeLesson.lessonOf(player.currentMediaItem?.mediaId)
+
+    /** Tells the lesson screen about the loop, the gap and new bookmarks. */
+    private fun publish() {
+        val id = lessonId()
+        session?.setSessionExtras(loop.extras(id, marks, id?.let { lessonSources.stream(it)?.mix } ?: LessonStream.Mix.BOTH))
+    }
+
+    /** Lock screen and notification: Bookmark while a lesson plays whole, Cool-down for practice. */
+    private fun layout(): ImmutableList<CommandButton> =
+        if (::player.isInitialized && lessonId() != null) ImmutableList.of(bookmarkButton) else ImmutableList.of(coolDownButton)
+
+    /** A bookmark where the lesson is now, set a few seconds back, as on the lesson screen. */
+    private fun bookmark() {
+        val id = lessonId() ?: return
+        val at = player.currentPosition
+        val dir = (application as CueNoteApp).lessons.lessonDir(id)
+        scope.launch {
+            val b = withContext(Dispatchers.IO) { runCatching { BookmarkStore(dir).add(at) }.getOrNull() } ?: return@launch
+            marks++
+            publish()
+            Toast.makeText(this@CarPlaybackService, "Bookmarked ${clock(b.atMs)}", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun lessonCommand(action: String, args: Bundle) {
+        when (action) {
+            // The screen may ask before the lesson it just queued is playing: then it waits for it.
+            WholeLesson.SET_LOOP -> if (args.getString(WholeLesson.LESSON) == lessonId()) applyLoop(args) else pendingLoop = Bundle(args)
+            WholeLesson.CLEAR_LOOP -> { loop.clear(); loopLesson = null; pendingLoop = null }
+            WholeLesson.SET_GAP -> loop.setGap(runCatching { LessonPlayer.Gap.valueOf(args.getString(WholeLesson.GAP)!!) }.getOrDefault(LessonPlayer.Gap.NONE))
+            WholeLesson.SET_MIX -> {
+                val m = runCatching { LessonStream.Mix.valueOf(args.getString(WholeLesson.MIX)!!) }.getOrNull()
+                (args.getString(WholeLesson.LESSON) ?: lessonId())?.let { lessonSources.stream(it) }?.let { s -> if (m != null) s.mix = m }
+                publish()
+            }
+            WholeLesson.STOP_GAP -> { loop.cancelGap(); player.pause() }
+            WholeLesson.BOOKMARK -> bookmark()
+        }
+    }
+
+    private fun applyLoop(args: Bundle) {
+        val a = args.getLong(WholeLesson.A); val b = args.getLong(WholeLesson.B)
+        if (b <= a) return
+        loopLesson = lessonId()
+        loop.set(LoopRange.Range(a, b), args.getString(WholeLesson.TITLE), args.getBoolean(WholeLesson.KEEP_PLACE))
+    }
+
+    private val bookmarkCommand = SessionCommand(WholeLesson.BOOKMARK, Bundle.EMPTY)
+    private val bookmarkButton = CommandButton.Builder(CommandButton.ICON_FLAG_FILLED)
+        .setDisplayName("Bookmark")
+        .setSessionCommand(bookmarkCommand)
+        .build()
+
     private val coolDownCommand = SessionCommand(ACTION_COOL_DOWN, Bundle.EMPTY)
     private val coolDownButton = CommandButton.Builder(CommandButton.ICON_UNDEFINED)
         .setDisplayName("Cool-down")
@@ -138,7 +227,8 @@ class CarPlaybackService : MediaLibraryService() {
         override fun onConnect(session: MediaSession, controller: MediaSession.ControllerInfo): MediaSession.ConnectionResult =
             MediaSession.ConnectionResult.AcceptedResultBuilder(session)
                 .setAvailableSessionCommands(
-                    MediaSession.ConnectionResult.DEFAULT_SESSION_AND_LIBRARY_COMMANDS.buildUpon().add(coolDownCommand).build(),
+                    MediaSession.ConnectionResult.DEFAULT_SESSION_AND_LIBRARY_COMMANDS.buildUpon().add(coolDownCommand)
+                        .apply { WholeLesson.commands.forEach(::add) }.build(),
                 )
                 .build()
 
@@ -146,6 +236,7 @@ class CarPlaybackService : MediaLibraryService() {
             session: MediaSession, controller: MediaSession.ControllerInfo, customCommand: SessionCommand, args: Bundle,
         ): ListenableFuture<SessionResult> = scope.future {
             if (customCommand.customAction == ACTION_COOL_DOWN) coolDown()
+            else lessonCommand(customCommand.customAction, args)
             SessionResult(SessionResult.RESULT_SUCCESS)
         }
 
@@ -185,7 +276,9 @@ class CarPlaybackService : MediaLibraryService() {
                 return@future MediaSession.MediaItemsWithStartPosition(mediaItems.filter { it.localConfiguration != null }, 0, C.TIME_UNSET)
             }
             sitting = queue.planId?.let { id -> Sitting(id, step = firstStep(queue.items)) }
-            MediaSession.MediaItemsWithStartPosition(queue.items, 0, C.TIME_UNSET)
+            // A whole lesson starts where the lesson screen asked; anything else from the top.
+            val at = if (WholeLesson.lessonOf(picked.mediaId) != null && startPositionMs != C.TIME_UNSET) startPositionMs else C.TIME_UNSET
+            MediaSession.MediaItemsWithStartPosition(queue.items, 0, at)
         }
 
         override fun onAddMediaItems(
@@ -213,5 +306,10 @@ class CarPlaybackService : MediaLibraryService() {
     private companion object {
         const val TAG = "CarPlayback"
         const val ACTION_COOL_DOWN = "com.cuenote.car.COOL_DOWN"
+
+        fun clock(ms: Long): String {
+            val s = ms / 1000
+            return if (s >= 3600) "%d:%02d:%02d".format(s / 3600, s / 60 % 60, s % 60) else "%d:%02d".format(s / 60, s % 60)
+        }
     }
 }

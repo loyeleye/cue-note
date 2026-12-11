@@ -128,7 +128,15 @@ class LessonStreamTest {
         assertEquals(LoopRange.Range(0, 4_000), LoopRange.aroundPlayhead(0, 600_000))
     }
 
-    @Test fun `nudging keeps A before B and inside the lesson`() {
+    @Test fun `the gap between rounds fits the choice and the passage`() {
+        assertEquals(0, LoopRange.gapMs("NONE", 20_000))
+        assertEquals(3_000, LoopRange.gapMs("BREATHE", 20_000))
+        assertEquals(20_000, LoopRange.gapMs("SING_BACK", 20_000))
+        assertEquals(3_000, LoopRange.gapMs("SING_BACK", 1_000))
+        assertEquals(45_000, LoopRange.gapMs("SING_BACK", 120_000))
+    }
+
+        @Test fun `nudging keeps A before B and inside the lesson`() {
         val r = LoopRange.Range(10_000, 12_000)
         assertEquals(11_000, LoopRange.nudge(r, true, 5_000, 60_000).startMs)
         assertEquals(11_000, LoopRange.nudge(r, false, -5_000, 60_000).endMs)
