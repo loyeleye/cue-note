@@ -136,3 +136,35 @@ class LessonStreamTest {
         assertEquals(60_000, LoopRange.nudge(r, false, 90_000, 60_000).endMs)
     }
 }
+
+class BookmarkStoreTest {
+    @Test fun `bookmarks land a few seconds back, in order, and survive a reload`() {
+        val dir = Files.createTempDirectory("lesson").toFile()
+        try {
+            val s = BookmarkStore(dir)
+            val late = s.add(60_000)
+            val early = s.add(3_000)
+            assertEquals(55_000, late.atMs)
+            assertEquals(0, early.atMs)
+            s.update(late.copy(name = "The high F"))
+            val again = BookmarkStore(dir).read()
+            assertEquals(listOf(early.id, late.id), again.bookmarks.map { it.id })
+            assertEquals("The high F", again.bookmarks.last().name)
+            s.remove(early.id)
+            assertEquals(1, s.read().bookmarks.size)
+            s.restore(early)
+            assertEquals(2, s.read().bookmarks.size)
+            val l = s.saveLoop(10_000, 20_000, "Bridge", "BREATHE", 0.75f)
+            assertEquals(listOf(l), BookmarkStore(dir).read().loops)
+        } finally { dir.deleteRecursively() }
+    }
+
+    @Test fun `a missing or broken file reads as empty`() {
+        val dir = Files.createTempDirectory("lesson").toFile()
+        try {
+            assertEquals(LessonMarks(), BookmarkStore(dir).read())
+            File(dir, BookmarkStore.FILE).writeText("{not json")
+            assertEquals(LessonMarks(), BookmarkStore(dir).read())
+        } finally { dir.deleteRecursively() }
+    }
+}
