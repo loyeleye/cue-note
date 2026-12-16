@@ -64,6 +64,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.cuenote.data.CardCount
+import com.cuenote.data.HomeNotes
 import com.cuenote.data.LessonEntity
 import com.cuenote.data.SetlistRow
 import com.cuenote.ui.ClipPlayer
@@ -82,6 +83,7 @@ import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import kotlin.random.Random
 
 /** Brass from the art pass: the one warm accent, for the moment that matters. */
 internal val Brass = com.cuenote.ui.Brass
@@ -111,6 +113,8 @@ fun HomeScreen(
     cardCounts: Map<String, CardCount> = emptyMap(),
     /** The notes to practice, newest lesson first. */
     setlist: List<SetlistRow> = emptyList(),
+    /** Every note in the teacher's words, on the setlist or not; Home mixes a few from the latest lessons. */
+    notes: List<SetlistRow> = emptyList(),
     /** The student's first name, for the greeting. */
     studentName: String? = null,
     /** Who taught a lesson, by lesson id, when known. */
@@ -140,6 +144,9 @@ fun HomeScreen(
     // Lessons tab: show one teacher's lessons only; null shows all.
     var teacherFilter by rememberSaveable { mutableStateOf<String?>(null) }
     val player = rememberClipPlayer()
+    // A fresh mix of the teacher's notes each time the app opens, kept steady while it's open.
+    val mixSeed = rememberSaveable { Random.nextLong() }
+    val homeNotes = remember(notes, mixSeed) { HomeNotes.pick(notes, HOME_NOTES, Random(mixSeed)) }
     // Start asks once, up front, whether to soundcheck first (unless one just ran).
     var asking by remember { mutableStateOf(false) }
     val start: () -> Unit = {
@@ -184,7 +191,7 @@ fun HomeScreen(
             player.error?.let { e -> item(key = "err") { Text(e, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) } }
             when (tab) {
                 0 -> homeTab(
-                    lessons, recordingInProgress, setlist, studentName, teacherName, hasTeacher, player,
+                    lessons, recordingInProgress, setlist, homeNotes, studentName, teacherName, hasTeacher, player,
                     modelStatus, onDownloadModels, start, onReturnToRecording, onSetupCheck, onTeachers,
                     onAllNotes = { tab = 1 },
                     cardCounts = cardCounts,
@@ -205,6 +212,7 @@ private fun LazyListScope.homeTab(
     lessons: List<LessonEntity>,
     recordingInProgress: Boolean,
     setlist: List<SetlistRow>,
+    homeNotes: List<SetlistRow>,
     studentName: String?,
     teacherName: (String) -> String?,
     hasTeacher: Boolean,
@@ -262,13 +270,13 @@ private fun LazyListScope.homeTab(
         item(key = "next") { NextLessonRow(nextLesson, onNextLesson) }
     }
     if (!firstRun) {
-        if (setlist.isEmpty()) {
+        if (homeNotes.isEmpty()) {
             item(key = "empty") {
                 EmptySetlist(false, last?.takeIf { it.pipelineState == "processing" || it.pipelineState == "recorded" } != null, last?.let { teacherName(it.id) })
             }
         } else {
-            item(key = "fromh") { SectionHead("From your teacher", "All ${setlist.size}", onAllNotes) }
-            item(key = "from") { FromYourTeacher(setlist, teacherName, onAllNotes) }
+            item(key = "fromh") { SectionHead("From your teacher", if (setlist.isEmpty()) "Practice" else "All ${setlist.size}", onAllNotes) }
+            item(key = "from") { FromYourTeacher(homeNotes, setlist.size, teacherName, onAllNotes) }
         }
     }
     if (last != null && last.pipelineState != "recording") {
@@ -281,19 +289,19 @@ private fun LazyListScope.homeTab(
 private const val HOME_NOTES = 3
 
 /**
- * A preview of the setlist on Home: the newest few notes in the teacher's
- * words, nothing the app wrote. A tap opens the Practice tab, so a sitting
+ * A preview on Home: a random mix of notes from the latest lessons (see
+ * [HomeNotes]) in the teacher's words, nothing the app wrote. A tap opens the Practice tab, so a sitting
  * still starts with the gentle start and the warm-up, never a cold drill.
  * At a large font size the cards stack instead of scrolling sideways.
  */
 @Composable
-private fun FromYourTeacher(setlist: List<SetlistRow>, teacherName: (String) -> String?, onOpen: () -> Unit) {
-    val shown = setlist.take(HOME_NOTES)
+private fun FromYourTeacher(shown: List<SetlistRow>, setlistSize: Int, teacherName: (String) -> String?, onOpen: () -> Unit) {
+    val allLabel = if (setlistSize > 0) "All $setlistSize in Practice" else "Open Practice"
     if (LocalDensity.current.fontScale >= 1.5f) {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            shown.take(2).forEachIndexed { i, r -> PreviewCard(r, i, setlist.size, teacherName, onOpen, Modifier.fillMaxWidth()) }
+            shown.take(2).forEachIndexed { i, r -> PreviewCard(r, i, shown.size, teacherName, onOpen, Modifier.fillMaxWidth()) }
             TicketRow(onClick = onOpen) {
-                Text("All ${setlist.size} in Practice", style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
+                Text(allLabel, style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
                 Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
             }
         }
@@ -301,9 +309,9 @@ private fun FromYourTeacher(setlist: List<SetlistRow>, teacherName: (String) -> 
     }
     LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.fillMaxWidth()) {
         itemsIndexed(shown, key = { _, r -> r.card.id }) { i, r ->
-            PreviewCard(r, i, setlist.size, teacherName, onOpen, Modifier.fillParentMaxWidth(0.82f))
+            PreviewCard(r, i, shown.size, teacherName, onOpen, Modifier.fillParentMaxWidth(0.82f))
         }
-        item(key = "all") { AllNotesTile(setlist.size, onOpen, Modifier.fillParentMaxWidth(0.5f)) }
+        item(key = "all") { AllNotesTile(allLabel, onOpen, Modifier.fillParentMaxWidth(0.5f)) }
     }
 }
 
@@ -347,7 +355,7 @@ private fun PreviewCard(r: SetlistRow, index: Int, total: Int, teacherName: (Str
 }
 
 @Composable
-private fun AllNotesTile(total: Int, onOpen: () -> Unit, modifier: Modifier) {
+private fun AllNotesTile(label: String, onOpen: () -> Unit, modifier: Modifier) {
     val m = MaterialTheme.colorScheme
     Column(
         modifier
@@ -360,7 +368,7 @@ private fun AllNotesTile(total: Int, onOpen: () -> Unit, modifier: Modifier) {
     ) {
         Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = null, tint = m.primary)
         Spacer(Modifier.height(8.dp))
-        Text("All $total in Practice", color = m.primary, style = MaterialTheme.typography.titleSmall)
+        Text(label, color = m.primary, style = MaterialTheme.typography.titleSmall)
     }
 }
 

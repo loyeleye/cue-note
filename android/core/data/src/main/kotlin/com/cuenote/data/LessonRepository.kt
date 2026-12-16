@@ -48,6 +48,13 @@ class LessonRepository(
     /** The student's own on/off switches for cards on the setlist. */
     val setlistStore = SetlistStore(context)
 
+    /**
+     * Every note in the teacher's words, on the setlist or not, newest lesson
+     * first. Home mixes a few from the latest lessons out of these.
+     */
+    val notes: kotlinx.coroutines.flow.Flow<List<SetlistRow>> =
+        cardDao?.observeWithLessons() ?: kotlinx.coroutines.flow.flowOf(emptyList())
+
     /** What to practice: cards on the setlist, newest lesson first. */
     val setlist: kotlinx.coroutines.flow.Flow<List<SetlistRow>> =
         (cardDao?.observeWithLessons() ?: kotlinx.coroutines.flow.flowOf(emptyList()))

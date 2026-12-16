@@ -123,6 +123,7 @@ private fun AppNav(app: CueNoteApp) {
     val cardCounts by app.lessons.cardCounts.collectAsStateWithLifecycle(emptyMap())
     val email by app.auth.signedInEmail.collectAsStateWithLifecycle(null)
     val setlist by app.lessons.setlist.collectAsStateWithLifecycle(emptyList())
+    val notes by app.lessons.notes.collectAsStateWithLifecycle(emptyList())
     // The student's teachers, for "Marigold said" on the notes.
     var myTeachers by remember { mutableStateOf<List<InvitedTeacher>>(emptyList()) }
     LaunchedEffect(email) {
@@ -209,6 +210,7 @@ private fun AppNav(app: CueNoteApp) {
                 lessons = lessons,
                 cardCounts = cardCounts,
                 setlist = setlist,
+                notes = notes,
                 studentName = firstSetup?.studentName,
                 hasTeacher = myTeachers.any { it.active },
                 teacherName = { lessonId -> teacherNameFor(app, myTeachers, firstSetup?.teacherName, lessonId, teacherVersion) },
