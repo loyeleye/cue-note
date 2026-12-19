@@ -615,6 +615,17 @@ reading or a tap mid-practice:
 - **Backing tracks**: the piano (and a slower copy) and demos for each note.
 - **Lessons**: the last 20 lessons on this phone, to listen back.
 
+While a lesson plays (from the car, or the lesson screen with the phone
+locked), **Next** and **Previous** jump between its chapters rather than
+doing nothing: its parts (each exercise or song), its tries, the teacher's
+notes, the student's bookmarks or their saved loops. The player's **Skip by**
+button goes round the ways this lesson has, and the line under the title says
+which and where the lesson is ("Tries: Sirens, try 3 · 4 of 14"). Skipping to
+a saved loop plays it round with its own gap and speed; Previous a few seconds
+into a chapter starts it again, as in a music player. A headphone
+double-press is Next too. The rules are `LessonChapters` in `:core:pipeline`,
+tested on the JVM.
+
 Nothing is recorded in the car, and it all plays from the phone's own copies,
 so it works with no signal. The same service drives the phone's own media
 controls and lock screen.

@@ -22,11 +22,14 @@ import com.cuenote.lesson.LoopRunner
 import com.cuenote.lesson.WholeLesson
 import com.cuenote.lesson.WholeLessonSourceFactory
 import com.cuenote.pipeline.BookmarkStore
+import com.cuenote.pipeline.audio.LessonChapters
 import com.cuenote.pipeline.audio.LessonStream
 import com.cuenote.pipeline.audio.LoopRange
 import com.google.common.collect.ImmutableList
 import com.google.common.util.concurrent.ListenableFuture
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
@@ -43,6 +46,12 @@ import kotlinx.coroutines.withContext
  * to the sitting just as Next or Skip would on the phone, so the teacher's
  * log and "Pick up at 4 of 6" stay right. A Cool-down button skips straight
  * to the cool-down, the car's answer to "Still feel easy?".
+ *
+ * A whole lesson plays as one long item, so Next and Previous (on the car,
+ * the lock screen, a headphone double-press) jump between its chapters
+ * instead: its parts, tries, the teacher's notes, the student's bookmarks or
+ * saved loops. A "Skip by" button goes round them, and the line under the
+ * title says which and where the lesson is ("Tries: Sirens, try 3 · 4 of 14").
  */
 class CarPlaybackService : MediaLibraryService() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -64,6 +73,16 @@ class CarPlaybackService : MediaLibraryService() {
     private var loopLesson: String? = null
     private var pendingLoop: Bundle? = null
 
+    // Next and Previous in a whole lesson: what the session sees, the lesson's chapters, and which way they skip.
+    private lateinit var sessionPlayer: ChapterPlayer
+    private var chapters: LessonChapters.Chapters? = null
+    private var chaptersOf: String? = null
+    private var skipBy: LessonChapters.By? = null
+    private val skipping = Mutex()
+    /** A loop's own speed, set by skipping to it: back to normal when a skip leaves it. */
+    private var loopSpeedFromSkip = false
+    private var lineTicker: Job? = null
+
     override fun onCreate() {
         super.onCreate()
         val app = application as CueNoteApp
@@ -81,6 +100,13 @@ class CarPlaybackService : MediaLibraryService() {
             .setHandleAudioBecomingNoisy(true)
             .build()
         loop = LoopRunner(player) { publish() }
+        sessionPlayer = ChapterPlayer(
+            player,
+            active = { lessonId() != null },
+            onNext = { skip(forward = true) },
+            onPrevious = { skip(forward = false) },
+            line = ::chapterLine,
+        )
         player.addListener(object : Player.Listener {
             override fun onMediaItemTransition(item: MediaItem?, reason: Int) {
                 item?.let(::reached)
@@ -88,6 +114,12 @@ class CarPlaybackService : MediaLibraryService() {
                 if (lessonId() != loopLesson) { loop.clear(); loopLesson = null }
                 pendingLoop?.takeIf { it.getString(WholeLesson.LESSON) == lessonId() }?.let { pendingLoop = null; applyLoop(it) }
                 if (lessonId() == null && player.playbackParameters.speed != 1f) player.setPlaybackSpeed(1f)
+                if (lessonId() != chaptersOf) {
+                    chapters = null
+                    chaptersOf = lessonId()
+                    loopSpeedFromSkip = false
+                    lessonId()?.let { id -> scope.launch { loadChapters(id) } }
+                }
                 session?.setCustomLayout(layout())
                 publish()
             }
@@ -95,8 +127,15 @@ class CarPlaybackService : MediaLibraryService() {
                 // Play pressed during the gap between rounds: go straight on.
                 if (playWhenReady && loop.inGap) loop.cancelGap()
             }
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                // The line under the title follows the lesson along while it plays.
+                lineTicker?.cancel()
+                lineTicker = if (!isPlaying) null else scope.launch {
+                    while (true) { delay(1_000); if (lessonId() != null) sessionPlayer.refresh() }
+                }
+            }
         })
-        session = MediaLibrarySession.Builder(this, player, Callback())
+        session = MediaLibrarySession.Builder(this, sessionPlayer, Callback())
             .setCustomLayout(layout())
             .build()
     }
@@ -170,9 +209,94 @@ class CarPlaybackService : MediaLibraryService() {
         session?.setSessionExtras(loop.extras(id, marks, id?.let { lessonSources.stream(it)?.mix } ?: LessonStream.Mix.BOTH))
     }
 
-    /** Lock screen and notification: Bookmark while a lesson plays whole, Cool-down for practice. */
-    private fun layout(): ImmutableList<CommandButton> =
-        if (::player.isInitialized && lessonId() != null) ImmutableList.of(bookmarkButton) else ImmutableList.of(coolDownButton)
+    /** Lock screen, notification and car: Bookmark and Skip by while a lesson plays whole, Cool-down for practice. */
+    private fun layout(): ImmutableList<CommandButton> {
+        if (!::player.isInitialized || lessonId() == null) return ImmutableList.of(coolDownButton)
+        val by = skipBy
+        val ways = chapters?.takeIf { chaptersOf == lessonId() }?.modes.orEmpty()
+        if (by == null || ways.size < 2) return ImmutableList.of(bookmarkButton)
+        return ImmutableList.of(bookmarkButton, skipByButton(by))
+    }
+
+    // ------------------------------------------------------------ Chapters
+
+    /** Reads the lesson's chapters again (bookmarks and loops may have changed on the screen). */
+    private suspend fun loadChapters(id: String): LessonChapters.Chapters? {
+        val app = application as CueNoteApp
+        val length = player.duration.takeIf { it != C.TIME_UNSET } ?: 0
+        val c = runCatching { lessonChapters(app, id, length) }.onFailure { Log.w(TAG, "Couldn't read the chapters of $id", it) }.getOrNull()
+        if (c == null || lessonId() != id) return null
+        val ways = chapters?.takeIf { chaptersOf == id }?.modes
+        chapters = c
+        chaptersOf = id
+        skipBy = c.keep(skipBy)
+        if (ways != c.modes) session?.setCustomLayout(layout())
+        sessionPlayer.refresh()
+        return c
+    }
+
+    /** Next or Previous while a lesson plays: the next chapter the way the student picked. */
+    private fun skip(forward: Boolean) {
+        val id = lessonId() ?: return
+        scope.launch {
+            // One at a time, so pressing Next twice goes two chapters on.
+            skipping.withLock {
+                val c = loadChapters(id) ?: return@withLock
+                val by = skipBy
+                val at = player.currentPosition
+                if (by == null) {
+                    // Nothing to skip by in this lesson: a plain jump.
+                    go(id, null, (at + if (forward) PLAIN_SKIP_MS else -PLAIN_SKIP_MS).coerceAtLeast(0))
+                    return@withLock
+                }
+                val list = c[by]
+                if (forward) LessonChapters.next(list, at)?.let { go(id, it, it.atMs) }
+                else {
+                    val to = LessonChapters.previous(list, at) ?: list.first().takeIf { by == LessonChapters.By.LOOPS }
+                    go(id, to, to?.atMs ?: 0)
+                }
+            }
+        }
+    }
+
+    /** Plays from [atMs]: a saved loop's chapter starts that loop, with its gap and speed; anything else leaves the loop. */
+    private fun go(id: String, to: LessonChapters.Chapter?, atMs: Long) {
+        val l = to?.loop
+        if (l != null) {
+            loop.setGap(runCatching { LessonPlayer.Gap.valueOf(l.gap) }.getOrDefault(LessonPlayer.Gap.NONE))
+            player.setPlaybackSpeed(l.speed)
+            loopSpeedFromSkip = l.speed != 1f
+            loopLesson = id
+            loop.set(LoopRange.Range(l.startMs, l.endMs), to.title, keepPlace = false)
+        } else {
+            val wasInGap = loop.inGap
+            loop.clear()
+            loopLesson = null
+            if (loopSpeedFromSkip) { player.setPlaybackSpeed(1f); loopSpeedFromSkip = false }
+            player.seekTo(atMs)
+            // Skipping out of the pause between rounds goes on playing.
+            if (wasInGap) player.play()
+        }
+        sessionPlayer.refresh()
+    }
+
+    /** "Skip by": the next way round, for the lesson playing. */
+    private fun nextSkipBy() {
+        val id = lessonId() ?: return
+        scope.launch {
+            val c = loadChapters(id) ?: return@launch
+            skipBy = c.after(skipBy)
+            session?.setCustomLayout(layout())
+            sessionPlayer.refresh()
+        }
+    }
+
+    /** The line under the lesson's title, or null when there's nothing to skip by. */
+    private fun chapterLine(): String? {
+        val c = chapters?.takeIf { chaptersOf == lessonId() } ?: return null
+        val by = skipBy ?: return null
+        return LessonChapters.describe(by, c[by], player.currentPosition)
+    }
 
     /** A bookmark where the lesson is now, set a few seconds back, as on the lesson screen. */
     private fun bookmark() {
@@ -183,6 +307,7 @@ class CarPlaybackService : MediaLibraryService() {
             val b = withContext(Dispatchers.IO) { runCatching { BookmarkStore(dir).add(at) }.getOrNull() } ?: return@launch
             marks++
             publish()
+            loadChapters(id)
             Toast.makeText(this@CarPlaybackService, "Bookmarked ${clock(b.atMs)}", Toast.LENGTH_SHORT).show()
         }
     }
@@ -200,6 +325,7 @@ class CarPlaybackService : MediaLibraryService() {
             }
             WholeLesson.STOP_GAP -> { loop.cancelGap(); player.pause() }
             WholeLesson.BOOKMARK -> bookmark()
+            ACTION_SKIP_BY -> nextSkipBy()
         }
     }
 
@@ -216,6 +342,12 @@ class CarPlaybackService : MediaLibraryService() {
         .setSessionCommand(bookmarkCommand)
         .build()
 
+    private val skipByCommand = SessionCommand(ACTION_SKIP_BY, Bundle.EMPTY)
+    private fun skipByButton(by: LessonChapters.By) = CommandButton.Builder(CommandButton.ICON_QUEUE_NEXT)
+        .setDisplayName("Skip by ${by.label.lowercase()}")
+        .setSessionCommand(skipByCommand)
+        .build()
+
     private val coolDownCommand = SessionCommand(ACTION_COOL_DOWN, Bundle.EMPTY)
     private val coolDownButton = CommandButton.Builder(CommandButton.ICON_UNDEFINED)
         .setDisplayName("Cool-down")
@@ -227,7 +359,7 @@ class CarPlaybackService : MediaLibraryService() {
         override fun onConnect(session: MediaSession, controller: MediaSession.ControllerInfo): MediaSession.ConnectionResult =
             MediaSession.ConnectionResult.AcceptedResultBuilder(session)
                 .setAvailableSessionCommands(
-                    MediaSession.ConnectionResult.DEFAULT_SESSION_AND_LIBRARY_COMMANDS.buildUpon().add(coolDownCommand)
+                    MediaSession.ConnectionResult.DEFAULT_SESSION_AND_LIBRARY_COMMANDS.buildUpon().add(coolDownCommand).add(skipByCommand)
                         .apply { WholeLesson.commands.forEach(::add) }.build(),
                 )
                 .build()
@@ -306,6 +438,9 @@ class CarPlaybackService : MediaLibraryService() {
     private companion object {
         const val TAG = "CarPlayback"
         const val ACTION_COOL_DOWN = "com.cuenote.car.COOL_DOWN"
+        const val ACTION_SKIP_BY = "com.cuenote.car.SKIP_BY"
+        /** Next and Previous in a lesson with no parts, notes, bookmarks or loops. */
+        const val PLAIN_SKIP_MS = 30_000L
 
         fun clock(ms: Long): String {
             val s = ms / 1000
